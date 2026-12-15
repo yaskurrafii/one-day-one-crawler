@@ -1,0 +1,104 @@
+"""Queue semantics: idempotent enqueue, race-safe claim, retry on failure."""
+
+import asyncio
+import datetime
+
+from app import domain
+
+TODAY = datetime.date(2026, 12, 15)
+
+
+async def claim_ignoring_backoff(pool):
+    """Clear retry backoff so tests don't have to wait a minute."""
+    async with pool.connection() as conn:
+        await conn.execute("UPDATE runs SET next_attempt_at = now() WHERE status = 'queued'")
+    return await domain.claim_next_run(pool)
+
+
+async def test_enqueue_is_idempotent(pool):
+    run1, created1 = await domain.enqueue_run(pool, "quotes", TODAY)
+    run2, created2 = await domain.enqueue_run(pool, "quotes", TODAY)
+
+    assert created1 is True
+    assert created2 is False
+    assert run1["id"] == run2["id"]
+
+
+async def test_concurrent_enqueues_create_exactly_one_run(pool):
+    results = await asyncio.gather(
+        *[domain.enqueue_run(pool, "quotes", TODAY) for _ in range(10)]
+    )
+
+    assert sum(created for _, created in results) == 1
+    assert len({run["id"] for run, _ in results}) == 1
+
+
+async def test_enqueue_daily_counts_only_new_runs(pool):
+    first = await domain.enqueue_daily(pool, ["quotes", "books"], TODAY)
+    second = await domain.enqueue_daily(pool, ["quotes", "books"], TODAY)
+
+    assert first == 2
+    assert second == 0
+
+
+async def test_claim_marks_running_and_empty_queue_returns_none(pool):
+    await domain.enqueue_run(pool, "quotes", TODAY)
+
+    run = await domain.claim_next_run(pool)
+
+    assert run["status"] == "running"
+    assert run["attempt"] == 1
+    assert await domain.claim_next_run(pool) is None
+
+
+async def test_concurrent_claims_never_double_claim(pool):
+    for i in range(5):
+        await domain.enqueue_run(pool, f"spider{i}", TODAY)
+
+    claims = await asyncio.gather(*[domain.claim_next_run(pool) for _ in range(8)])
+
+    claimed = [c for c in claims if c is not None]
+    assert len(claimed) == 5
+    assert len({c["id"] for c in claimed}) == 5
+
+
+async def test_finish_success_records_items(pool):
+    await domain.enqueue_run(pool, "quotes", TODAY)
+    run = await domain.claim_next_run(pool)
+
+    done = await domain.finish_run(pool, run["id"], ok=True, items_scraped=42)
+
+    assert done["status"] == "succeeded"
+    assert done["items_scraped"] == 42
+    assert done["finished_at"] is not None
+    assert done["error"] is None
+
+
+async def test_failed_run_backs_off_before_retry(pool):
+    await domain.enqueue_run(pool, "quotes", TODAY)
+    run = await domain.claim_next_run(pool)
+
+    requeued = await domain.finish_run(
+        pool, run["id"], ok=False, items_scraped=0, error="boom"
+    )
+
+    assert requeued["status"] == "queued"
+    # next_attempt_at is in the future, so an immediate claim finds nothing.
+    assert await domain.claim_next_run(pool) is None
+
+
+async def test_failed_run_requeues_until_max_attempts(pool):
+    await domain.enqueue_run(pool, "quotes", TODAY)
+
+    result = None
+    for attempt in range(1, 4):
+        run = await claim_ignoring_backoff(pool)
+        assert run is not None
+        assert run["attempt"] == attempt
+        result = await domain.finish_run(
+            pool, run["id"], ok=False, items_scraped=0, error="boom"
+        )
+
+    assert result["status"] == "failed"
+    assert result["error"] == "boom"
+    assert await claim_ignoring_backoff(pool) is None

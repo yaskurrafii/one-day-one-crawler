@@ -150,10 +150,11 @@ async def test_unset_api_key_fails_closed(client, monkeypatch):
     assert resp.status_code == 503
 
 
-async def test_reads_do_not_require_api_key(client, monkeypatch):
+async def test_reads_do_not_require_api_key(anon_client, monkeypatch):
     monkeypatch.setenv("API_KEY", "sekrit")
 
-    resp = await client.get("/runs")
+    # No X-API-Key header at all — reads are deliberately public.
+    resp = await anon_client.get("/runs")
 
     assert resp.status_code == 200
 

@@ -13,18 +13,24 @@ from app.main import create_app
 TEST_API_KEY = "test-key"
 
 
-def test_database_url() -> str:
-    """A `_test` sibling of the app DSN, so tests can never touch dev data."""
+def _test_database_url() -> str:
+    """A `_test` sibling of the app DSN, so tests can never touch dev data.
+
+    Underscore-prefixed on purpose: a `test_`-named helper gets collected as
+    a test case the moment another test module imports it. Only the database
+    name changes — connection parameters (sslmode, timeouts, …) survive.
+    """
     explicit = os.environ.get("TEST_DATABASE_URL")
     if explicit:
         return explicit
-    base, _, name = database_url().rpartition("/")
-    return f"{base}/{name.split('?')[0]}_test"
+    base, _, last = database_url().rpartition("/")
+    name, sep, query = last.partition("?")
+    return f"{base}/{name}_test{sep}{query}"
 
 
 @pytest.fixture(scope="session")
 def _test_database() -> str:
-    dsn = test_database_url()
+    dsn = _test_database_url()
     dbname = dsn.rpartition("/")[2].split("?")[0]
     if not dbname.endswith("_test"):
         pytest.exit(f"refusing to run tests against non-test database '{dbname}'")

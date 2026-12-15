@@ -23,6 +23,8 @@ POLL_SECONDS = float(os.environ.get("POLL_SECONDS", "3"))
 RUN_TIMEOUT_SECONDS = float(os.environ.get("RUN_TIMEOUT_SECONDS", "600"))
 SCHEDULE_UTC_HOUR = int(os.environ.get("SCHEDULE_UTC_HOUR", "0"))
 ERROR_TAIL_CHARS = 2000
+# A run older than timeout + grace cannot still be alive; see reap_stale_runs.
+STALE_GRACE_SECONDS = 60
 
 log = logging.getLogger("worker")
 
@@ -97,12 +99,27 @@ async def main() -> None:
     log.info("worker up — %d spider(s): %s", len(spiders), ", ".join(sorted(spiders)))
     try:
         while True:
-            await scheduler_tick(pool, spiders)
-            run = await domain.claim_next_run(pool)
-            if run is None:
+            try:
+                await scheduler_tick(pool, spiders)
+                stale = await domain.reap_stale_runs(
+                    pool, stale_seconds=RUN_TIMEOUT_SECONDS + STALE_GRACE_SECONDS
+                )
+                for row in stale:
+                    log.warning(
+                        "run %s: reaped stale '%s' (worker died mid-run?)",
+                        row["id"],
+                        row["spider"],
+                    )
+                run = await domain.claim_next_run(pool)
+                if run is None:
+                    await asyncio.sleep(POLL_SECONDS)
+                    continue
+                await execute_run(pool, run)
+            except Exception:
+                # One bad tick (DB blip, bookkeeping error) must not kill the
+                # loop permanently.
+                log.exception("worker tick failed; retrying in %ss", POLL_SECONDS)
                 await asyncio.sleep(POLL_SECONDS)
-                continue
-            await execute_run(pool, run)
     finally:
         await pool.close()
 

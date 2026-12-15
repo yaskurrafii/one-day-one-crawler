@@ -5,6 +5,7 @@ import datetime
 from psycopg.types.json import Json
 
 from app import domain
+from app.routes import utc_today
 
 TODAY = datetime.date(2026, 12, 15)
 YESTERDAY = datetime.date(2026, 12, 14)
@@ -55,10 +56,20 @@ async def test_trigger_run_created_then_replayed(client):
 
 
 async def test_trigger_run_with_explicit_date(client):
-    resp = await client.post("/spiders/quotes/runs", json={"run_date": "2026-12-14"})
+    yesterday = (utc_today() - datetime.timedelta(days=1)).isoformat()
+
+    resp = await client.post("/spiders/quotes/runs", json={"run_date": yesterday})
 
     assert resp.status_code == 201
-    assert resp.json()["run"]["run_date"] == "2026-12-14"
+    assert resp.json()["run"]["run_date"] == yesterday
+
+
+async def test_future_and_ancient_run_dates_are_rejected(client):
+    future = (utc_today() + datetime.timedelta(days=1)).isoformat()
+
+    for run_date in (future, "1900-01-01", "0001-01-01", "9999-12-31"):
+        resp = await client.post("/spiders/quotes/runs", json={"run_date": run_date})
+        assert resp.status_code == 422, run_date
 
 
 async def test_trigger_unknown_spider_returns_404(client):
@@ -137,3 +148,22 @@ async def test_reads_do_not_require_api_key(client, monkeypatch):
     resp = await client.get("/runs")
 
     assert resp.status_code == 200
+
+
+async def test_non_ascii_api_key_is_401_not_500(client, monkeypatch):
+    monkeypatch.setenv("API_KEY", "sekrit")
+
+    # Send as latin-1 bytes — exactly what a raw HTTP client can put on the
+    # wire; the server decodes it to a non-ASCII str.
+    resp = await client.post(
+        "/spiders/quotes/runs",
+        headers={b"X-API-Key": "ü-nope".encode("latin-1")},
+    )
+
+    assert resp.status_code == 401
+
+
+async def test_invalid_status_filter_returns_422(client):
+    resp = await client.get("/runs", params={"status": "exploded"})
+
+    assert resp.status_code == 422

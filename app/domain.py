@@ -92,6 +92,39 @@ async def claim_next_run(pool: AsyncConnectionPool) -> dict[str, Any] | None:
         return await cur.fetchone()
 
 
+async def reap_stale_runs(
+    pool: AsyncConnectionPool, *, stale_seconds: float
+) -> list[dict[str, Any]]:
+    """Requeue (or fail) runs stuck in 'running' because a worker died mid-run.
+
+    execute_run kills any crawl at RUN_TIMEOUT_SECONDS, so a run that has
+    been 'running' longer than that (plus a grace period) cannot still be
+    alive — without this, a crashed worker would strand the run forever and
+    UNIQUE (spider, run_date) would block re-enqueueing it.
+    """
+    async with pool.connection() as conn:
+        cur = await conn.execute(
+            """
+            UPDATE runs
+            SET status = CASE
+                    WHEN attempt >= max_attempts THEN 'failed'
+                    ELSE 'queued'
+                END,
+                error = 'reaped: worker died mid-run',
+                next_attempt_at = now(),
+                finished_at = CASE
+                    WHEN attempt >= max_attempts THEN now()
+                    ELSE NULL
+                END
+            WHERE status = 'running'
+              AND started_at < now() - %s * interval '1 second'
+            RETURNING *
+            """,
+            (stale_seconds,),
+        )
+        return await cur.fetchall()
+
+
 async def finish_run(
     pool: AsyncConnectionPool,
     run_id: int,
@@ -100,7 +133,11 @@ async def finish_run(
     items_scraped: int,
     error: str | None = None,
 ) -> dict[str, Any]:
-    """Mark a run finished; failed runs are re-queued until max_attempts."""
+    """Mark a run finished; failed runs are re-queued until max_attempts.
+
+    Only a run that is still 'running' can be finished: a late or duplicate
+    report must never resurrect finished work.
+    """
     async with pool.connection() as conn:
         if ok:
             cur = await conn.execute(
@@ -108,7 +145,7 @@ async def finish_run(
                 UPDATE runs
                 SET status = 'succeeded', items_scraped = %s, error = NULL,
                     finished_at = now()
-                WHERE id = %s
+                WHERE id = %s AND status = 'running'
                 RETURNING *
                 """,
                 (items_scraped, run_id),
@@ -128,14 +165,16 @@ async def finish_run(
                         WHEN attempt >= max_attempts THEN now()
                         ELSE NULL
                     END
-                WHERE id = %s
+                WHERE id = %s AND status = 'running'
                 RETURNING *
                 """,
                 (error, items_scraped, RETRY_DELAY_SECONDS, run_id),
             )
         row = await cur.fetchone()
     if row is None:
-        raise RunNotFound(f"run {run_id} does not exist")
+        # The run was already finished (or reaped): return it untouched.
+        # get_run raises RunNotFound if the id never existed.
+        return await get_run(pool, run_id)
     return row
 
 

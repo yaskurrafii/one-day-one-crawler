@@ -102,3 +102,59 @@ async def test_failed_run_requeues_until_max_attempts(pool):
     assert result["status"] == "failed"
     assert result["error"] == "boom"
     assert await claim_ignoring_backoff(pool) is None
+
+
+async def test_late_finish_never_resurrects_a_finished_run(pool):
+    await domain.enqueue_run(pool, "quotes", TODAY)
+    run = await domain.claim_next_run(pool)
+    await domain.finish_run(pool, run["id"], ok=True, items_scraped=42)
+
+    late = await domain.finish_run(
+        pool, run["id"], ok=False, items_scraped=0, error="late duplicate report"
+    )
+
+    assert late["status"] == "succeeded"
+    assert late["items_scraped"] == 42
+    assert late["error"] is None
+
+
+async def test_reaper_requeues_stale_running_run(pool):
+    await domain.enqueue_run(pool, "quotes", TODAY)
+    run = await domain.claim_next_run(pool)
+    async with pool.connection() as conn:
+        await conn.execute(
+            "UPDATE runs SET started_at = now() - interval '1 hour' WHERE id = %s",
+            (run["id"],),
+        )
+
+    reaped = await domain.reap_stale_runs(pool, stale_seconds=600)
+
+    assert [r["id"] for r in reaped] == [run["id"]]
+    assert reaped[0]["status"] == "queued"
+    # And it is immediately claimable again.
+    assert (await domain.claim_next_run(pool))["id"] == run["id"]
+
+
+async def test_reaper_leaves_fresh_running_runs_alone(pool):
+    await domain.enqueue_run(pool, "quotes", TODAY)
+    await domain.claim_next_run(pool)
+
+    assert await domain.reap_stale_runs(pool, stale_seconds=600) == []
+
+
+async def test_reaper_fails_stale_run_at_max_attempts(pool):
+    await domain.enqueue_run(pool, "quotes", TODAY)
+    for _ in range(2):
+        run = await claim_ignoring_backoff(pool)
+        await domain.finish_run(pool, run["id"], ok=False, items_scraped=0, error="boom")
+    run = await claim_ignoring_backoff(pool)  # attempt 3 of 3
+    async with pool.connection() as conn:
+        await conn.execute(
+            "UPDATE runs SET started_at = now() - interval '1 hour' WHERE id = %s",
+            (run["id"],),
+        )
+
+    reaped = await domain.reap_stale_runs(pool, stale_seconds=600)
+
+    assert reaped[0]["status"] == "failed"
+    assert await claim_ignoring_backoff(pool) is None

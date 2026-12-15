@@ -3,7 +3,7 @@
 import datetime
 import os
 import secrets
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
 from psycopg_pool import AsyncConnectionPool
@@ -15,6 +15,12 @@ router = APIRouter()
 
 DEFAULT_PAGE_SIZE = 20
 MAX_PAGE_SIZE = 100
+# How far back a manual trigger may backfill. Anything outside
+# [today - window, today] is rejected so the platform can't be used as a
+# crawl amplifier by walking arbitrary dates.
+MAX_BACKFILL_DAYS = 7
+
+RunStatus = Literal["queued", "running", "succeeded", "failed"]
 
 LimitParam = Annotated[int, Query(ge=1, le=MAX_PAGE_SIZE)]
 BeforeIdParam = Annotated[int | None, Query(ge=1)]
@@ -72,6 +78,11 @@ class SpiderOut(BaseModel):
     last_run: RunOut | None
 
 
+def utc_today() -> datetime.date:
+    """The scheduler runs on UTC; manual triggers must agree with it."""
+    return datetime.datetime.now(datetime.UTC).date()
+
+
 def get_pool(request: Request) -> AsyncConnectionPool:
     return request.app.state.pool
 
@@ -92,7 +103,11 @@ async def require_api_key(
     expected = os.environ.get("API_KEY")
     if not expected:
         return
-    if x_api_key is None or not secrets.compare_digest(x_api_key, expected):
+    # Compare as bytes: compare_digest raises TypeError on non-ASCII str,
+    # which would turn a bad key into a 500 instead of a 401.
+    if x_api_key is None or not secrets.compare_digest(
+        x_api_key.encode(), expected.encode()
+    ):
         raise HTTPException(status_code=401, detail="invalid or missing X-API-Key")
 
 
@@ -124,7 +139,16 @@ async def trigger_run(
     """Queue a run for a spider. Idempotent per (spider, day):
     re-triggering returns the existing run with status 200."""
     require_known_spider(request, spider)
-    run_date = (body.run_date if body else None) or datetime.date.today()
+    today = utc_today()
+    run_date = (body.run_date if body else None) or today
+    if not (today - datetime.timedelta(days=MAX_BACKFILL_DAYS) <= run_date <= today):
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"run_date must be within the last {MAX_BACKFILL_DAYS} days"
+                " and not in the future"
+            ),
+        )
     run, created = await domain.enqueue_run(get_pool(request), spider, run_date)
     if not created:
         response.status_code = 200
@@ -135,7 +159,7 @@ async def trigger_run(
 async def list_runs(
     request: Request,
     spider: str | None = None,
-    status: str | None = None,
+    status: RunStatus | None = None,
     limit: LimitParam = DEFAULT_PAGE_SIZE,
     before_id: BeforeIdParam = None,
 ) -> dict[str, Any]:

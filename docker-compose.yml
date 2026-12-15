@@ -1,6 +1,7 @@
 services:
   db:
     image: postgres:16-alpine
+    restart: unless-stopped
     environment:
       POSTGRES_USER: crawler
       POSTGRES_PASSWORD: crawler # dev-only credentials
@@ -15,8 +16,10 @@ services:
 
   api:
     build: .
+    restart: unless-stopped
     environment:
       DATABASE_URL: postgresql://crawler:crawler@db:5432/crawler
+      API_KEY: ${API_KEY:-dev-api-key} # dev default — override in any real deployment
     ports:
       - "8000:8000"
     depends_on:
@@ -25,6 +28,7 @@ services:
 
   worker:
     build: .
+    restart: unless-stopped
     command: ["python", "-m", "app.worker"]
     environment:
       DATABASE_URL: postgresql://crawler:crawler@db:5432/crawler

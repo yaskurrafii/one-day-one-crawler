@@ -41,7 +41,7 @@ today's run for every spider. Then:
 curl localhost:8000/spiders
 
 # trigger a run by hand (idempotent — do it twice, get the same run back)
-curl -X POST localhost:8000/spiders/quotes/runs
+curl -X POST localhost:8000/spiders/quotes/runs -H "X-API-Key: dev-api-key"
 
 # watch it
 curl localhost:8000/runs?spider=quotes
@@ -104,7 +104,7 @@ CI runs everything (minus the network test) on every push.
 | Env var | Default | Meaning |
 |---|---|---|
 | `DATABASE_URL` | `postgresql://crawler:crawler@localhost:5433/crawler` | Postgres DSN |
-| `API_KEY` | *(unset)* | if set, mutating endpoints require `X-API-Key` |
+| `API_KEY` | *(unset; compose sets `dev-api-key`)* | if set, mutating endpoints require `X-API-Key` |
 | `SCHEDULE_UTC_HOUR` | `0` | hour (UTC) after which today's runs are enqueued |
 | `RUN_TIMEOUT_SECONDS` | `600` | per-crawl subprocess timeout |
 | `POLL_SECONDS` | `3` | worker idle poll interval |

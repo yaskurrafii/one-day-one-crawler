@@ -3,7 +3,7 @@
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 
 from . import domain
@@ -42,6 +42,11 @@ def create_app() -> FastAPI:
 
     @app.get("/healthz")
     async def healthz() -> dict[str, str]:
+        try:
+            async with app.state.pool.connection() as conn:
+                await conn.execute("SELECT 1")
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail="database unreachable") from exc
         return {"status": "ok"}
 
     return app

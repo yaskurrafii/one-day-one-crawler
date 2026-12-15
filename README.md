@@ -30,6 +30,7 @@ The API looks simple (five endpoints). The engineering is underneath:
 ## Quickstart
 
 ```bash
+cp .env.example .env   # local API key; compose refuses to start without one
 docker compose up --build
 ```
 
@@ -104,10 +105,14 @@ CI runs everything (minus the network test) on every push.
 | Env var | Default | Meaning |
 |---|---|---|
 | `DATABASE_URL` | `postgresql://crawler:crawler@localhost:5433/crawler` | Postgres DSN |
-| `API_KEY` | *(unset; compose sets `dev-api-key`)* | if set, mutating endpoints require `X-API-Key` |
+| `API_KEY` | *(none — compose reads it from `.env`)* | mutating endpoints require `X-API-Key`; **fail closed**: unset means writes are disabled (503) |
 | `SCHEDULE_UTC_HOUR` | `0` | hour (UTC) after which today's runs are enqueued |
 | `RUN_TIMEOUT_SECONDS` | `600` | per-crawl subprocess timeout |
 | `POLL_SECONDS` | `3` | worker idle poll interval |
+
+Read endpoints (`GET /runs`, `/items`, …) are deliberately public — this is
+a demo/portfolio platform serving sandbox data. Scope any real deployment
+accordingly.
 
 ## Design
 

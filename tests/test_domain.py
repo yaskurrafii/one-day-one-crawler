@@ -66,7 +66,9 @@ async def test_finish_success_records_items(pool):
     await domain.enqueue_run(pool, "quotes", TODAY)
     run = await domain.claim_next_run(pool)
 
-    done = await domain.finish_run(pool, run["id"], ok=True, items_scraped=42)
+    done = await domain.finish_run(
+        pool, run["id"], attempt=run["attempt"], ok=True, items_scraped=42
+    )
 
     assert done["status"] == "succeeded"
     assert done["items_scraped"] == 42
@@ -79,7 +81,7 @@ async def test_failed_run_backs_off_before_retry(pool):
     run = await domain.claim_next_run(pool)
 
     requeued = await domain.finish_run(
-        pool, run["id"], ok=False, items_scraped=0, error="boom"
+        pool, run["id"], attempt=run["attempt"], ok=False, items_scraped=0, error="boom"
     )
 
     assert requeued["status"] == "queued"
@@ -96,7 +98,7 @@ async def test_failed_run_requeues_until_max_attempts(pool):
         assert run is not None
         assert run["attempt"] == attempt
         result = await domain.finish_run(
-            pool, run["id"], ok=False, items_scraped=0, error="boom"
+            pool, run["id"], attempt=run["attempt"], ok=False, items_scraped=0, error="boom"
         )
 
     assert result["status"] == "failed"
@@ -107,15 +109,47 @@ async def test_failed_run_requeues_until_max_attempts(pool):
 async def test_late_finish_never_resurrects_a_finished_run(pool):
     await domain.enqueue_run(pool, "quotes", TODAY)
     run = await domain.claim_next_run(pool)
-    await domain.finish_run(pool, run["id"], ok=True, items_scraped=42)
+    await domain.finish_run(pool, run["id"], attempt=run["attempt"], ok=True, items_scraped=42)
 
     late = await domain.finish_run(
-        pool, run["id"], ok=False, items_scraped=0, error="late duplicate report"
+        pool,
+        run["id"],
+        attempt=run["attempt"],
+        ok=False,
+        items_scraped=0,
+        error="late duplicate report",
     )
 
     assert late["status"] == "succeeded"
     assert late["items_scraped"] == 42
     assert late["error"] is None
+
+
+async def test_slow_worker_from_older_attempt_cannot_finish_newer_attempt(pool):
+    """The reaper's own scenario: worker 1 was only slow, not dead."""
+    await domain.enqueue_run(pool, "quotes", TODAY)
+    first = await domain.claim_next_run(pool)  # attempt 1
+    async with pool.connection() as conn:
+        await conn.execute(
+            "UPDATE runs SET started_at = now() - interval '1 hour' WHERE id = %s",
+            (first["id"],),
+        )
+    await domain.reap_stale_runs(pool, stale_seconds=600)
+    second = await domain.claim_next_run(pool)  # attempt 2, running
+
+    # Worker 1 finally reports "success" with its own partial item count.
+    stale_report = await domain.finish_run(
+        pool, first["id"], attempt=first["attempt"], ok=True, items_scraped=7
+    )
+
+    assert stale_report["status"] == "running"  # untouched; attempt 2 owns it
+    assert stale_report["attempt"] == 2
+
+    done = await domain.finish_run(
+        pool, second["id"], attempt=second["attempt"], ok=True, items_scraped=99
+    )
+    assert done["status"] == "succeeded"
+    assert done["items_scraped"] == 99
 
 
 async def test_reaper_requeues_stale_running_run(pool):
@@ -146,7 +180,9 @@ async def test_reaper_fails_stale_run_at_max_attempts(pool):
     await domain.enqueue_run(pool, "quotes", TODAY)
     for _ in range(2):
         run = await claim_ignoring_backoff(pool)
-        await domain.finish_run(pool, run["id"], ok=False, items_scraped=0, error="boom")
+        await domain.finish_run(
+            pool, run["id"], attempt=run["attempt"], ok=False, items_scraped=0, error="boom"
+        )
     run = await claim_ignoring_backoff(pool)  # attempt 3 of 3
     async with pool.connection() as conn:
         await conn.execute(

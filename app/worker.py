@@ -24,6 +24,9 @@ RUN_TIMEOUT_SECONDS = float(os.environ.get("RUN_TIMEOUT_SECONDS", "600"))
 SCHEDULE_UTC_HOUR = int(os.environ.get("SCHEDULE_UTC_HOUR", "0"))
 ERROR_TAIL_CHARS = 2000
 # A run older than timeout + grace cannot still be alive; see reap_stale_runs.
+# ponytail: the threshold derives from THIS worker's RUN_TIMEOUT_SECONDS, so
+# workers configured with different timeouts would disagree about staleness —
+# move the deadline onto the run row at claim time if mixed fleets ever exist.
 STALE_GRACE_SECONDS = 60
 
 log = logging.getLogger("worker")
@@ -77,7 +80,7 @@ async def execute_run(pool: AsyncConnectionPool, run: dict[str, Any]) -> None:
 
     items = await count_items(pool, run["id"])
     result = await domain.finish_run(
-        pool, run["id"], ok=ok, items_scraped=items, error=error
+        pool, run["id"], attempt=run["attempt"], ok=ok, items_scraped=items, error=error
     )
     log.info("run %s: %s (%s items)", run["id"], result["status"], items)
 

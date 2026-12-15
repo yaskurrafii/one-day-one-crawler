@@ -19,7 +19,8 @@ services:
     restart: unless-stopped
     environment:
       DATABASE_URL: postgresql://crawler:crawler@db:5432/crawler
-      API_KEY: ${API_KEY:-dev-api-key} # dev default — override in any real deployment
+      # Compose reads .env automatically: cp .env.example .env
+      API_KEY: ${API_KEY:?API_KEY is not set — copy .env.example to .env first}
     ports:
       - "8000:8000"
     depends_on:

@@ -129,14 +129,18 @@ async def finish_run(
     pool: AsyncConnectionPool,
     run_id: int,
     *,
+    attempt: int,
     ok: bool,
     items_scraped: int,
     error: str | None = None,
 ) -> dict[str, Any]:
     """Mark a run finished; failed runs are re-queued until max_attempts.
 
-    Only a run that is still 'running' can be finished: a late or duplicate
-    report must never resurrect finished work.
+    Only the attempt that claimed the run may finish it. A bare status check
+    is not enough: after a reap and re-claim the row is 'running' again, and
+    a slow-but-alive first worker would otherwise overwrite the newer
+    attempt's work. Late, duplicate or stale-attempt reports leave the row
+    untouched.
     """
     async with pool.connection() as conn:
         if ok:
@@ -145,10 +149,10 @@ async def finish_run(
                 UPDATE runs
                 SET status = 'succeeded', items_scraped = %s, error = NULL,
                     finished_at = now()
-                WHERE id = %s AND status = 'running'
+                WHERE id = %s AND status = 'running' AND attempt = %s
                 RETURNING *
                 """,
-                (items_scraped, run_id),
+                (items_scraped, run_id, attempt),
             )
         else:
             cur = await conn.execute(
@@ -165,15 +169,16 @@ async def finish_run(
                         WHEN attempt >= max_attempts THEN now()
                         ELSE NULL
                     END
-                WHERE id = %s AND status = 'running'
+                WHERE id = %s AND status = 'running' AND attempt = %s
                 RETURNING *
                 """,
-                (error, items_scraped, RETRY_DELAY_SECONDS, run_id),
+                (error, items_scraped, RETRY_DELAY_SECONDS, run_id, attempt),
             )
         row = await cur.fetchone()
     if row is None:
-        # The run was already finished (or reaped): return it untouched.
-        # get_run raises RunNotFound if the id never existed.
+        # The run was already finished, reaped, or re-claimed by a newer
+        # attempt: return it untouched. get_run raises RunNotFound if the id
+        # never existed.
         return await get_run(pool, run_id)
     return row
 

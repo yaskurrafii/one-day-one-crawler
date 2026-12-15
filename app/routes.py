@@ -1,6 +1,7 @@
 """HTTP layer: thin routers that delegate to app.domain."""
 
 import datetime
+import logging
 import os
 import secrets
 from typing import Annotated, Any, Literal
@@ -12,6 +13,7 @@ from pydantic import BaseModel
 from . import domain
 
 router = APIRouter()
+log = logging.getLogger("api")
 
 DEFAULT_PAGE_SIZE = 20
 MAX_PAGE_SIZE = 100
@@ -99,10 +101,16 @@ def require_known_spider(request: Request, spider: str) -> None:
 async def require_api_key(
     x_api_key: Annotated[str | None, Header()] = None,
 ) -> None:
-    """Write-protection: if API_KEY is set, mutating endpoints require it."""
+    """Write-protection for mutating endpoints. Fail closed: a deployment
+    that forgot to set API_KEY gets disabled writes and a loud log line,
+    never a silently open API."""
     expected = os.environ.get("API_KEY")
     if not expected:
-        return
+        log.warning("write rejected: API_KEY is not configured on this server")
+        raise HTTPException(
+            status_code=503,
+            detail="API_KEY is not configured on this server; writes are disabled",
+        )
     # Compare as bytes: compare_digest raises TypeError on non-ASCII str,
     # which would turn a bad key into a 500 instead of a 401.
     if x_api_key is None or not secrets.compare_digest(

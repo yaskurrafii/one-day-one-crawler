@@ -133,13 +133,21 @@ async def test_latest_items_returns_only_newest_successful_run(client, pool):
 async def test_api_key_required_when_configured(client, monkeypatch):
     monkeypatch.setenv("API_KEY", "sekrit")
 
-    denied = await client.post("/spiders/quotes/runs")
+    stale_default = await client.post("/spiders/quotes/runs")  # client's test-key
     wrong = await client.post("/spiders/quotes/runs", headers={"X-API-Key": "nope"})
     allowed = await client.post("/spiders/quotes/runs", headers={"X-API-Key": "sekrit"})
 
-    assert denied.status_code == 401
+    assert stale_default.status_code == 401
     assert wrong.status_code == 401
     assert allowed.status_code == 201
+
+
+async def test_unset_api_key_fails_closed(client, monkeypatch):
+    monkeypatch.delenv("API_KEY")
+
+    resp = await client.post("/spiders/quotes/runs")
+
+    assert resp.status_code == 503
 
 
 async def test_reads_do_not_require_api_key(client, monkeypatch):

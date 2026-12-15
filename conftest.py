@@ -28,12 +28,19 @@ async def pool(_database_available):
 
 
 @pytest_asyncio.fixture
-async def client(pool):
+async def client(pool, monkeypatch):
+    # Auth fails closed, so the default test client is a configured,
+    # authenticated one; auth tests override env/headers per request.
+    monkeypatch.setenv("API_KEY", "test-key")
     app = create_app()
     # Lifespan doesn't run under ASGITransport; wire state by hand and stub
     # spider discovery so API tests don't depend on Scrapy.
     app.state.pool = pool
     app.state.spiders = {"quotes", "books"}
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as c:
+    async with AsyncClient(
+        transport=transport,
+        base_url="http://test",
+        headers={"X-API-Key": "test-key"},
+    ) as c:
         yield c
